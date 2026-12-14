@@ -8,4 +8,4 @@ Created with [sbpf](https://github.com/deanmlittle/sbpf)
 
 Binary: `deploy/sbpf-asm-abort.so`, 136 bytes, sha256 `7df0cd2fe4383dcaf90d7a773cee2d1f64cd708a07248ab8979512e1d3c21754`.
 
-Programs to protect are listed in [`abort-targets.toml`](abort-targets.toml). The `Abort stage` workflow keeps an abort buffer staged for each one, owned by its Squads vault, and [`stager/`](stager) prints the Squads transaction-builder payload when it is needed. See [RUNBOOK.md](RUNBOOK.md).
+Programs to protect are listed in [`abort-targets.toml`](abort-targets.toml). The `Emergency abort` workflow writes the abort buffer for a program, owned by its Squads vault, and exports the Upgrade transaction for the Squads transaction builder; a daily check confirms every listed program can still be aborted. See [RUNBOOK.md](RUNBOOK.md).
