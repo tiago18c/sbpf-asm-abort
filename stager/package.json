@@ -1,0 +1,26 @@
+{
+  "name": "abort-stager",
+  "private": true,
+  "type": "module",
+  "description": "Stage emergency-abort buffers and build Squads upgrade payloads",
+  "engines": { "node": ">=22.18" },
+  "bin": { "abort-stager": "src/cli.ts" },
+  "scripts": {
+    "check": "node src/cli.ts check",
+    "stage": "node src/cli.ts stage",
+    "payload": "node src/cli.ts payload",
+    "test": "node --test test/unit.test.ts",
+    "e2e": "bash test/e2e.sh",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@solana/web3.js": "1.98.4",
+    "bs58": "6.0.0",
+    "smol-toml": "1.9.1"
+  },
+  "devDependencies": {
+    "@sqds/multisig": "2.1.4",
+    "@types/node": "24.10.1",
+    "typescript": "5.9.3"
+  }
+}

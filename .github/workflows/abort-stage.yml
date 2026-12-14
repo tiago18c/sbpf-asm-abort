@@ -1,0 +1,175 @@
+name: Abort stage
+
+# Keeps one emergency-abort buffer staged per program listed in abort-targets.toml.
+# The stager key only creates buffers and hands their authority to each program's Squads
+# vault; it cannot upgrade anything. Approvals in Squads remain the only control. See RUNBOOK.md.
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  push:
+    branches: [master]
+    paths:
+      - abort-targets.toml
+      - deploy/sbpf-asm-abort.so
+      - src/sbpf-asm-abort/**
+      - stager/**
+      - .github/workflows/abort-stage.yml
+  pull_request:
+    paths:
+      - abort-targets.toml
+      - deploy/sbpf-asm-abort.so
+      - src/sbpf-asm-abort/**
+      - stager/**
+      - .github/workflows/abort-stage.yml
+  workflow_dispatch:
+    inputs:
+      network:
+        description: Network(s) to stage
+        type: choice
+        options: [both, devnet, mainnet]
+        default: both
+      program:
+        description: Only this program (name from abort-targets.toml); empty = all
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify binary, config and stager
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: stager/package-lock.json
+
+      - name: Cache sbpf
+        id: sbpf-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/sbpf
+          key: sbpf-3d970b60
+
+      - name: Install sbpf
+        if: steps.sbpf-cache.outputs.cache-hit != 'true'
+        run: cargo install --git https://github.com/blueshift-gg/sbpf --rev 3d970b601631b1a147b331c3635362f80248dce1 --locked sbpf
+
+      - name: Rebuild abort binary and compare with committed .so
+        run: |
+          work="$(mktemp -d)/sbpf-asm-abort"
+          mkdir -p "$work" && cp -r src Cargo.toml "$work/"
+          (cd "$work" && sbpf build)
+          cmp "$work/deploy/sbpf-asm-abort.so" deploy/sbpf-asm-abort.so
+          sha256sum deploy/sbpf-asm-abort.so
+
+      - name: Install stager
+        working-directory: stager
+        run: npm ci --ignore-scripts
+
+      - name: Unit tests, typecheck, config
+        working-directory: stager
+        run: |
+          npm test
+          npm run typecheck
+          node -e "import('./src/lib.ts').then(m => m.loadConfig('../abort-targets.toml'))"
+
+  plan:
+    name: Select networks
+    runs-on: ubuntu-latest
+    needs: verify
+    # Never let a pull request or another branch reach the stager key.
+    if: github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
+    outputs:
+      networks: ${{ steps.select.outputs.networks }}
+    steps:
+      - id: select
+        env:
+          INPUT: ${{ inputs.network || 'both' }}
+        run: |
+          case "$INPUT" in
+            both) echo 'networks=["devnet","mainnet"]' >> "$GITHUB_OUTPUT" ;;
+            devnet|mainnet) echo "networks=[\"$INPUT\"]" >> "$GITHUB_OUTPUT" ;;
+            *) echo "bad network $INPUT"; exit 1 ;;
+          esac
+
+  stage:
+    name: Stage ${{ matrix.network }}
+    runs-on: ubuntu-latest
+    needs: plan
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        network: ${{ fromJSON(needs.plan.outputs.networks) }}
+    # Restrict this environment to the master branch in repo settings. No required reviewers:
+    # the stager key can only create buffers whose authority is the vault.
+    environment: ${{ matrix.network }}
+    # Per program, so a manual single-program dispatch is never dropped behind a queued full run.
+    # Overlapping runs can at worst stage one spare buffer, which check reports.
+    concurrency:
+      group: abort-stage-${{ matrix.network }}-${{ inputs.program || 'all' }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: stager/package-lock.json
+
+      - name: Install stager
+        working-directory: stager
+        run: npm ci --ignore-scripts --omit=dev
+
+      # Secrets are fetched only after all toolchain setup has run.
+      - name: Load stager config from Doppler
+        uses: dopplerhq/secrets-fetch-action@451892f16195f9ac360e1a5bcbf0b5fd0e957534 # v2.0.0
+        with:
+          auth-method: oidc
+          doppler-identity-id: ${{ vars.DOPPLER_SERVICE_IDENTITY_ID }}
+          doppler-project: ${{ vars.DOPPLER_PROJECT }}
+          doppler-config: ${{ matrix.network == 'mainnet' && 'prd_github' || 'stg_github' }}
+          inject-env-vars: true
+
+      - name: Stage buffers
+        working-directory: stager
+        env:
+          NETWORK: ${{ matrix.network }}
+          PROGRAM: ${{ inputs.program }}
+        run: |
+          : "${STAGER_KEYPAIR:?Set STAGER_KEYPAIR (JSON byte array) in Doppler}"
+          if [ -n "${RPC_URL:-}" ]; then export "RPC_URL_${NETWORK^^}=$RPC_URL"; fi
+          args=(stage --network "$NETWORK" --summary "$GITHUB_STEP_SUMMARY")
+          if [ -n "$PROGRAM" ]; then
+            listed=$(node -e "import('./src/lib.ts').then(m => console.log(m.loadConfig('../abort-targets.toml').targets.some(t => t.name === process.argv[1] && t.network === process.argv[2])))" "$PROGRAM" "$NETWORK")
+            if [ "$listed" != true ]; then echo "$PROGRAM is not listed on $NETWORK; skipping"; exit 0; fi
+            args+=(--program "$PROGRAM")
+          fi
+          node src/cli.ts "${args[@]}"
+
+  alert:
+    name: Alert on failure
+    runs-on: ubuntu-latest
+    needs: [verify, plan, stage]
+    # Any failed job on master (including verify, which would otherwise skip staging silently).
+    if: failure() && github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
+    steps:
+      - env:
+          WEBHOOK: ${{ secrets.ABORT_ALERT_WEBHOOK }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "$WEBHOOK" ]; then echo "::error::ABORT_ALERT_WEBHOOK not set; no alert sent"; exit 1; fi
+          payload=$(jq -n --arg text "Emergency abort staging FAILED: some programs may be unprotected. $RUN_URL" '{text: $text}')
+          curl -fsS -X POST -H 'Content-Type: application/json' --data "$payload" "$WEBHOOK"

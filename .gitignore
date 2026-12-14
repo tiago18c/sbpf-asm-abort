@@ -9,3 +9,4 @@ keypair.json
 package-lock.json
 test-ledger
 yarn.lock
+!stager/package-lock.json
