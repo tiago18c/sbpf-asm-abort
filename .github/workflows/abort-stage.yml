@@ -150,7 +150,9 @@ jobs:
           PROGRAM: ${{ inputs.program }}
         run: |
           : "${STAGER_KEYPAIR:?Set STAGER_KEYPAIR (JSON byte array) in Doppler}"
-          if [ -n "${RPC_URL:-}" ]; then export "RPC_URL_${NETWORK^^}=$RPC_URL"; fi
+          : "${RPC_URL:?Set RPC_URL in Doppler (use {API_KEY} as the key placeholder)}"
+          export "RPC_URL_${NETWORK^^}=$RPC_URL"
+          if [ -n "${RPC_API_KEY:-}" ]; then export "RPC_API_KEY_${NETWORK^^}=$RPC_API_KEY"; fi
           args=(stage --network "$NETWORK" --summary "$GITHUB_STEP_SUMMARY")
           if [ -n "$PROGRAM" ]; then
             listed=$(node -e "import('./src/lib.ts').then(m => console.log(m.loadConfig('../abort-targets.toml').targets.some(t => t.name === process.argv[1] && t.network === process.argv[2])))" "$PROGRAM" "$NETWORK")

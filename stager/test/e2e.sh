@@ -53,7 +53,6 @@ path = "$REPO/deploy/sbpf-asm-abort.so"
 sha256 = "7df0cd2fe4383dcaf90d7a773cee2d1f64cd708a07248ab8979512e1d3c21754"
 
 [networks.localnet]
-rpc_url = "$URL"
 stager = "$(pk stager)"
 allow_plain_authority = true
 
@@ -64,6 +63,7 @@ localnet = { program_id = "$(pk prog_a)", upgrade_authority = "$(pk vault)" }
 localnet = { program_id = "$(pk prog_b)", upgrade_authority = "$(pk vault)" }
 EOF
 C="--config targets.toml"
+export RPC_URL_LOCALNET="$URL"
 count_buffers() { $SOL program show --buffers --buffer-authority "$(pk vault)" | grep -c "$(pk vault)" || true; }
 
 echo "== check before staging"

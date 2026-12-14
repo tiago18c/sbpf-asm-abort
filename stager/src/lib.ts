@@ -70,7 +70,6 @@ const STATE_PROGRAMDATA = 3;
 
 export interface NetworkConfig {
   name: string;
-  rpcUrl: string;
   /** Expected stager pubkey; null until configured. */
   stager: PublicKey | null;
   minStagerBalanceSol: number;
@@ -154,7 +153,32 @@ export function sha256Hex(data: Uint8Array): string {
   return createHash("sha256").update(data).digest("hex");
 }
 
-export function loadConfig(path: string, env: NodeJS.ProcessEnv = process.env): Config {
+/**
+ * RPC endpoints are never committed: they come from the environment (Doppler in CI), because they
+ * usually carry a provider API key. RPC_URL_<NETWORK> is required. If RPC_API_KEY_<NETWORK> is
+ * set, the URL must contain the placeholder {API_KEY}, which is replaced by the key, so the key
+ * can be stored and rotated on its own.
+ */
+export function rpcUrl(networkName: string, env: NodeJS.ProcessEnv = process.env): string {
+  const suffix = networkName.toUpperCase().replace(/-/g, "_");
+  const url = env[`RPC_URL_${suffix}`];
+  if (!url) {
+    throw new ConfigError(`RPC_URL_${suffix} is not set: the RPC endpoint for ${networkName} comes from the environment (Doppler)`);
+  }
+  const key = env[`RPC_API_KEY_${suffix}`];
+  if (!key) {
+    if (url.includes("{API_KEY}")) {
+      throw new ConfigError(`RPC_URL_${suffix} contains {API_KEY} but RPC_API_KEY_${suffix} is not set`);
+    }
+    return url;
+  }
+  if (!url.includes("{API_KEY}")) {
+    throw new ConfigError(`RPC_API_KEY_${suffix} is set but RPC_URL_${suffix} has no {API_KEY} placeholder`);
+  }
+  return url.replaceAll("{API_KEY}", encodeURIComponent(key));
+}
+
+export function loadConfig(path: string): Config {
   const absPath = resolve(path);
   const root = expectTable(parseToml(readFileSync(absPath, "utf8")), absPath);
   rejectUnknownKeys(root, ["binary", "networks", "programs"], "top level");
@@ -175,21 +199,19 @@ export function loadConfig(path: string, env: NodeJS.ProcessEnv = process.env): 
     const table = expectTable(raw, where);
     rejectUnknownKeys(
       table,
-      ["rpc_url", "stager", "min_stager_balance_sol", "allow_plain_authority"],
+      ["stager", "min_stager_balance_sol", "allow_plain_authority"],
       where,
     );
     const allowPlainAuthority = table.allow_plain_authority === true;
     if (allowPlainAuthority && name === "mainnet") {
       throw new ConfigError(`${where}: allow_plain_authority is not permitted on mainnet`);
     }
-    const envRpc = env[`RPC_URL_${name.toUpperCase()}`];
     const minBalance = table.min_stager_balance_sol ?? 0.05;
     if (typeof minBalance !== "number" || minBalance < 0) {
       throw new ConfigError(`${where}.min_stager_balance_sol: expected a non-negative number`);
     }
     networks.set(name, {
       name,
-      rpcUrl: envRpc && envRpc.length > 0 ? envRpc : expectString(table.rpc_url, `${where}.rpc_url`),
       stager:
         table.stager === undefined || table.stager === ""
           ? null
@@ -558,7 +580,7 @@ export async function inspectNetwork(
   options: { commitment?: Finality; simulate?: boolean; onlyProgram?: string } = {},
 ): Promise<NetworkReport> {
   const commitment = options.commitment ?? "confirmed";
-  const connection = new Connection(network.rpcUrl, commitment);
+  const connection = new Connection(rpcUrl(network.name), commitment);
   const allTargets = config.targets.filter((t) => t.network === network.name);
   const reports: TargetReport[] = [];
   const networkProblems: string[] = [];

@@ -19,6 +19,7 @@ import {
   parseProgramData,
   payloadTransaction,
   programDataAddress,
+  rpcUrl,
   stagingInstructions,
   upgradeIx,
   vaultPda,
@@ -60,9 +61,7 @@ test("config parses both networks and derives the vault", () => {
   const config = loadConfig(
     writeConfig(`
 [networks.devnet]
-rpc_url = "http://localhost:8899"
 [networks.mainnet]
-rpc_url = "http://localhost:8899"
 
 [programs.foo]
 devnet = { program_id = "${program}", multisig = "${ms}", vault_index = 0 }
@@ -76,14 +75,15 @@ mainnet = { program_id = "${k()}", multisig = "${k()}", vault_index = 2 }
 });
 
 test("config rejects mistakes", () => {
-  const net = `[networks.mainnet]\nrpc_url = "x"\n`;
+  const net = `[networks.mainnet]\n`;
   const cases: [string, RegExp][] = [
     [`${net}[programs.a]\nmainnet = { program_id = "${k()}", multisig = "${k()}" }`, /vault_index/],
     [`${net}[programs.a]\nmainnet = { program_id = "notbase58!", multisig = "${k()}", vault_index = 0 }`, /base58/],
     [`${net}[programs.a]\nmainnet = { program_id = "${k()}", multisig = "${k()}", vault_index = 0, vualt = 1 }`, /unknown key/],
     [`${net}[programs.a]\ndevnet = { program_id = "${k()}", multisig = "${k()}", vault_index = 0 }`, /not defined/],
-    [`[networks.mainnet]\nrpc_url = "x"\nallow_plain_authority = true\n`, /not permitted on mainnet/],
+    [`[networks.mainnet]\nallow_plain_authority = true\n`, /not permitted on mainnet/],
     [`${net}[programs.a]\nmainnet = { program_id = "${k()}", upgrade_authority = "${k()}" }`, /allow_plain_authority/],
+    [`[networks.mainnet]\nrpc_url = "https://example.com"\n`, /unknown key/],
     [`${net}[programs.Bad]\nmainnet = { program_id = "${k()}", multisig = "${k()}", vault_index = 0 }`, /name must match/],
   ];
   const dup = k();
@@ -99,7 +99,7 @@ test("config rejects mistakes", () => {
 test("config rejects a binary that does not match the pin", () => {
   const dir = mkdtempSync(join(tmpdir(), "abort-stager-"));
   const path = join(dir, "targets.toml");
-  writeFileSync(path, `[binary]\npath = "${BINARY}"\nsha256 = "${"0".repeat(64)}"\n[networks.devnet]\nrpc_url = "x"\n`);
+  writeFileSync(path, `[binary]\npath = "${BINARY}"\nsha256 = "${"0".repeat(64)}"\n[networks.devnet]\n`);
   assert.throws(() => loadConfig(path), /config pins/);
 });
 
@@ -191,4 +191,19 @@ test("binding memo round-trips and rejects junk", () => {
   assert.ok(parseBindingMemo(bindingMemo(program))!.equals(program));
   assert.equal(parseBindingMemo("hello"), null);
   assert.equal(parseBindingMemo("sbpf-abort:v1:not-a-key!"), null);
+});
+
+test("RPC endpoints come from the environment, never the config", () => {
+  assert.throws(() => rpcUrl("devnet", {}), /RPC_URL_DEVNET is not set/);
+  assert.equal(rpcUrl("devnet", { RPC_URL_DEVNET: "https://a.example" }), "https://a.example");
+  assert.equal(
+    rpcUrl("mainnet", { RPC_URL_MAINNET: "https://rpc.example/?api-key={API_KEY}", RPC_API_KEY_MAINNET: "k/1" }),
+    "https://rpc.example/?api-key=k%2F1",
+  );
+  assert.equal(rpcUrl("my-net", { RPC_URL_MY_NET: "https://b.example" }), "https://b.example");
+  assert.throws(() => rpcUrl("mainnet", { RPC_URL_MAINNET: "https://rpc.example/{API_KEY}" }), /RPC_API_KEY_MAINNET is not set/);
+  assert.throws(
+    () => rpcUrl("mainnet", { RPC_URL_MAINNET: "https://rpc.example", RPC_API_KEY_MAINNET: "k" }),
+    /no \{API_KEY\} placeholder/,
+  );
 });

@@ -38,9 +38,14 @@ it was approved. The stager key can create buffers but can never upgrade anythin
 
 ## Incident steps
 
-1. Build the payload (no keys needed; any machine with Node 24 and the repo):
+1. Build the payload (no signing keys needed; any machine with Node 24 and the repo). The RPC
+   endpoint comes from the environment, never from the repo: use the one in Doppler, or the public
+   endpoint if Doppler is unreachable.
    ```sh
    cd stager && npm ci --ignore-scripts
+   export RPC_URL_MAINNET="$(doppler secrets get RPC_URL --plain -c prd_github)"
+   export RPC_API_KEY_MAINNET="$(doppler secrets get RPC_API_KEY --plain -c prd_github)"  # if set
+   # or, as a fallback: export RPC_URL_MAINNET=https://api.mainnet-beta.solana.com
    node src/cli.ts payload --network mainnet --program <name>
    ```
    It checks the target live, simulates the upgrade (fee paid by the stager's account in simulation
@@ -84,7 +89,14 @@ can make the job fail by creating buffers under a vault.
 
 - Generate a stager keypair per network. Put its public key in `abort-targets.toml` (`stager`) and
   the keypair (JSON byte array) in Doppler as `STAGER_KEYPAIR`, configs `stg_github` (devnet) and
-  `prd_github` (mainnet). Set `RPC_URL` there too: a private RPC is recommended, since the checks use
+  `prd_github` (mainnet). RPC endpoints are never committed; set them in the same Doppler configs:
+  - `RPC_URL`: the endpoint, with the literal placeholder `{API_KEY}` where the key goes, e.g.
+    `https://<provider>/?api-key={API_KEY}`.
+  - `RPC_API_KEY`: the provider key, substituted into the placeholder. It is optional: leave it unset
+    if the URL needs no key, and then the URL must not contain the placeholder.
+
+  The workflow maps these to `RPC_URL_<NETWORK>` / `RPC_API_KEY_<NETWORK>`, which is what the
+  stager reads, so local runs set those directly. A private RPC is recommended, since the checks use
   `getProgramAccounts`, `getSignaturesForAddress` and `getTransaction`. Fund each stager with a small
   balance; each buffer locks about 0.0021 SOL of rent, which goes to the vault when consumed.
 - Repo variables `DOPPLER_SERVICE_IDENTITY_ID` and `DOPPLER_PROJECT`; secret `ABORT_ALERT_WEBHOOK`

@@ -6,13 +6,14 @@ path = "deploy/sbpf-asm-abort.so"
 # Must match the hash published in README.md. The stager refuses to run if the file differs.
 sha256 = "7df0cd2fe4383dcaf90d7a773cee2d1f64cd708a07248ab8979512e1d3c21754"
 
+# RPC endpoints are not committed. They come from Doppler (RPC_URL and RPC_API_KEY per config) or,
+# locally, from RPC_URL_<NETWORK> / RPC_API_KEY_<NETWORK>. See RUNBOOK.md.
+
 [networks.devnet]
-rpc_url = "https://api.devnet.solana.com"     # env RPC_URL_DEVNET overrides
 stager = ""                                    # pubkey of the CI stager key for devnet
 min_stager_balance_sol = 0.05
 
 [networks.mainnet]
-rpc_url = "https://api.mainnet-beta.solana.com" # env RPC_URL_MAINNET overrides
 stager = ""                                    # pubkey of the CI stager key for mainnet
 min_stager_balance_sol = 0.05
 

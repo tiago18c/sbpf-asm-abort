@@ -15,6 +15,7 @@ import {
   loadConfig,
   payloadTransaction,
   programDataAddress,
+  rpcUrl,
   stageBuffer,
   upgradeIx,
   type Config,
@@ -34,6 +35,10 @@ options:
   --no-simulate          skip upgrade simulation in check
   --summary <path>       append a markdown summary (e.g. $GITHUB_STEP_SUMMARY)
   --json                 payload: print JSON instead of markdown
+
+environment (per network, e.g. RPC_URL_DEVNET; injected from Doppler in CI):
+  RPC_URL_<NETWORK>      RPC endpoint (required; never committed)
+  RPC_API_KEY_<NETWORK>  optional; replaces {API_KEY} in RPC_URL_<NETWORK>
 `;
 
 function fail(message: string): never {
@@ -191,7 +196,7 @@ async function main() {
           `keypair ${stager.publicKey.toBase58()} is not the configured stager ${network.stager.toBase58()} for ${network.name}`,
         );
       }
-      const connection = new Connection(network.rpcUrl, "confirmed");
+      const connection = new Connection(rpcUrl(network.name), "confirmed");
       // Always confirmed here, so a buffer staged moments ago is not staged twice.
       const before = await inspectNetwork(config, network, {
         commitment: "confirmed",
@@ -236,7 +241,7 @@ async function main() {
         `no usable payload for ${values.program} on ${network.name} (status ${t.status}); run stage first if it needs a buffer`,
       );
     }
-    const connection = new Connection(network.rpcUrl, commitment);
+    const connection = new Connection(rpcUrl(network.name), commitment);
     const { blockhash } = await connection.getLatestBlockhash(commitment);
     const ix = upgradeIx(t.target.programId, t.buffer, t.target.authority);
     const base58 = payloadTransaction(ix, t.target.authority, blockhash);
@@ -311,6 +316,7 @@ async function main() {
 }
 
 main().catch((e) => {
+  if (e instanceof ConfigError) fail(e.message);
   console.error(e instanceof Error ? (e.stack ?? e.message) : e);
   process.exit(2);
 });
