@@ -1,0 +1,16 @@
+# Emergency abort targets. Public addresses only; every change goes through a PR.
+# See RUNBOOK.md. Validate locally with: python3 scripts/targets.py validate
+#
+# RPC endpoints and keys are not committed. CI reads them from Doppler; see RUNBOOK.md.
+
+[binary]
+path = "deploy/sbpf-asm-abort.so"
+# Must match the hash published in README.md. The workflow refuses to run if the file differs.
+sha256 = "7df0cd2fe4383dcaf90d7a773cee2d1f64cd708a07248ab8979512e1d3c21754"
+
+# One table per program; either network may be omitted. vault_index is the Squads v4 vault index
+# (usually 0); the vault derived from multisig + vault_index must be the program's upgrade authority.
+#
+# [programs.my-program]
+# devnet  = { program_id = "...", multisig = "...", vault_index = 0 }
+# mainnet = { program_id = "...", multisig = "...", vault_index = 0 }

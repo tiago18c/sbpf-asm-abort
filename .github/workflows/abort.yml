@@ -1,0 +1,360 @@
+name: Emergency abort
+
+# Prepares a Squads proposal that replaces a program listed in abort-targets.toml with the
+# 136-byte abort binary. A manual run writes a fresh buffer (authority: the program's Squads
+# vault) with solana-foundation/github-actions and exports the Upgrade transaction with
+# squads-program-action for the Squads transaction builder. Nothing executes without multisig
+# approval. A daily health check confirms every target can still be aborted. See RUNBOOK.md.
+
+on:
+  workflow_dispatch:
+    inputs:
+      network:
+        description: Network
+        type: choice
+        options: [mainnet, devnet]
+        default: mainnet
+      program:
+        description: Program name from abort-targets.toml
+        type: string
+        required: true
+      priority-fee:
+        description: Priority fee for the buffer transactions (micro-lamports per CU)
+        type: string
+        default: "100000"
+  schedule:
+    - cron: "17 6 * * *"
+  push:
+    branches: [master]
+    paths:
+      - abort-targets.toml
+      - deploy/sbpf-asm-abort.so
+      - src/sbpf-asm-abort/**
+      - scripts/**
+      - .github/workflows/abort.yml
+  pull_request:
+    paths:
+      - abort-targets.toml
+      - deploy/sbpf-asm-abort.so
+      - src/sbpf-asm-abort/**
+      - scripts/**
+      - .github/workflows/abort.yml
+
+permissions:
+  contents: read
+
+env:
+  AGAVE_VERSION: v4.4.2
+  AGAVE_SHA256: 165d29fa81f8a0bce57c647124e38b3e0f1a03fedbb29c2d197df1a780467b1b
+  SQUADS_PROGRAM: SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf
+  # write-program-buffer reads ./target/deploy/<program>.so
+  SO_NAME: sbpf_asm_abort
+  MIN_DEPLOYER_BALANCE_SOL: "0.05"
+
+jobs:
+  verify:
+    name: Verify binary and targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Cache sbpf
+        id: sbpf-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/sbpf
+          key: sbpf-3d970b60
+
+      - name: Install sbpf
+        if: steps.sbpf-cache.outputs.cache-hit != 'true'
+        run: cargo install --git https://github.com/blueshift-gg/sbpf --rev 3d970b601631b1a147b331c3635362f80248dce1 --locked sbpf
+
+      - name: Rebuild abort binary and compare with committed .so
+        run: |
+          work="$(mktemp -d)/sbpf-asm-abort"
+          mkdir -p "$work" && cp -r src Cargo.toml "$work/"
+          (cd "$work" && sbpf build)
+          cmp "$work/deploy/sbpf-asm-abort.so" deploy/sbpf-asm-abort.so
+
+      - name: Validate targets
+        run: |
+          python3 -m unittest discover -s scripts
+          python3 scripts/targets.py validate
+
+  abort:
+    name: Abort ${{ inputs.program }} on ${{ inputs.network }}
+    runs-on: ubuntu-latest
+    needs: verify
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+    timeout-minutes: 30
+    # Restrict this environment to master in repo settings. No required reviewers: the run only
+    # prepares a proposal; the multisig approval is the control.
+    environment: ${{ inputs.network }}
+    concurrency:
+      group: abort-${{ inputs.network }}-${{ inputs.program }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      NETWORK: ${{ inputs.network }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Resolve target
+        id: target
+        env:
+          PROGRAM: ${{ inputs.program }}
+        run: |
+          python3 scripts/targets.py resolve "$NETWORK" "$PROGRAM" | tee -a "$GITHUB_OUTPUT"
+
+      - &install-agave
+        name: Install Agave CLI
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/agave.tar.bz2" \
+            "https://github.com/anza-xyz/agave/releases/download/$AGAVE_VERSION/solana-release-x86_64-unknown-linux-gnu.tar.bz2"
+          echo "$AGAVE_SHA256  $RUNNER_TEMP/agave.tar.bz2" | sha256sum -c -
+          tar -xjf "$RUNNER_TEMP/agave.tar.bz2" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/solana-release/bin" >> "$GITHUB_PATH"
+
+      - name: Place abort binary
+        run: |
+          mkdir -p target/deploy
+          cp deploy/sbpf-asm-abort.so "target/deploy/$SO_NAME.so"
+          python3 scripts/targets.py validate
+
+      # Secrets are fetched only after all toolchain setup has run.
+      - &doppler
+        name: Load config from Doppler
+        uses: dopplerhq/secrets-fetch-action@451892f16195f9ac360e1a5bcbf0b5fd0e957534 # v2.0.0
+        with:
+          auth-method: oidc
+          doppler-identity-id: ${{ vars.DOPPLER_SERVICE_IDENTITY_ID }}
+          doppler-project: ${{ vars.DOPPLER_PROJECT }}
+          doppler-config: ${{ env.NETWORK == 'mainnet' && 'prd_github' || 'stg_github' }}
+          inject-env-vars: true
+
+      - &rpc
+        name: Compose RPC URL
+        run: |
+          : "${RPC_URL:?Set RPC_URL in Doppler}"
+          : "${DEPLOYER_KEYPAIR:?Set DEPLOYER_KEYPAIR in Doppler}"
+          url="$RPC_URL"
+          if [ -n "${RPC_API_KEY:-}" ]; then
+            [[ "$url" == *"{API_KEY}"* ]] || { echo "::error::RPC_API_KEY is set but RPC_URL has no {API_KEY} placeholder"; exit 1; }
+            url="${url//\{API_KEY\}/$RPC_API_KEY}"
+          elif [[ "$url" == *"{API_KEY}"* ]]; then
+            echo "::error::RPC_URL contains {API_KEY} but RPC_API_KEY is not set"; exit 1
+          fi
+          # The shared actions interpolate the URL into shell commands unquoted.
+          [[ "$url" =~ ^https?://[A-Za-z0-9._~:/?=%+-]+$ ]] || { echo "::error::RPC URL may only contain [A-Za-z0-9._~:/?=%+-] (no &)"; exit 1; }
+          echo "::add-mask::$url"
+          echo "RPC=$url" >> "$GITHUB_ENV"
+
+      - name: Check the vault is the upgrade authority
+        id: vault
+        env:
+          PROGRAM_ID: ${{ steps.target.outputs.program_id }}
+          MULTISIG: ${{ steps.target.outputs.multisig }}
+          VAULT_INDEX: ${{ steps.target.outputs.vault_index }}
+        run: |
+          vault=$(solana find-program-derived-address "$SQUADS_PROGRAM" string:multisig "pubkey:$MULTISIG" string:vault "u8:$VAULT_INDEX" --output json-compact \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["address"])')
+          authority=$(solana program show "$PROGRAM_ID" --url "$RPC" --output json | python3 scripts/targets.py authority)
+          echo "vault=$vault" >> "$GITHUB_OUTPUT"
+          if [ "$authority" != "$vault" ]; then
+            echo "::error::upgrade authority of $PROGRAM_ID is $authority, not the vault $vault; the upgrade would fail"
+            exit 1
+          fi
+
+      - name: Write buffer
+        id: buffer
+        uses: solana-foundation/github-actions/prepare-squads-release@9374fd6227868ee06b51d4cc9bda51edbf604bfe
+        with:
+          program: ${{ env.SO_NAME }}
+          program-id: ${{ steps.target.outputs.program_id }}
+          rpc-url: ${{ env.RPC }}
+          keypair: ${{ env.DEPLOYER_KEYPAIR }}
+          squads-vault: ${{ steps.vault.outputs.vault }}
+          priority-fee: ${{ inputs.priority-fee }}
+          program-buffer-use-rpc: "true"
+          program-buffer-retry-attempts: "3"
+          program-buffer-write-timeout-minutes: "5"
+
+      - name: Check buffer contents and authority
+        env:
+          BUFFER: ${{ steps.buffer.outputs.buffer }}
+          VAULT: ${{ steps.vault.outputs.vault }}
+        run: |
+          : "${BUFFER:?no buffer was created}"
+          # Check at finalized commitment, waiting for the write and the authority transfer to
+          # finalize: squads-program-action reads at the RPC's default (finalized) commitment and
+          # fails at once if the buffer is not visible there yet.
+          for _ in $(seq 60); do
+            if account=$(solana account "$BUFFER" --url "$RPC" --output json --commitment finalized 2>/dev/null) \
+              && python3 scripts/targets.py check-buffer "$VAULT" <<<"$account" 2>/dev/null; then
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::buffer $BUFFER did not pass the check at finalized commitment within 120s"
+          [ -n "${account:-}" ] && python3 scripts/targets.py check-buffer "$VAULT" <<<"$account"
+          exit 1
+
+      - name: Export Squads transaction
+        id: squads
+        uses: solana-foundation/squads-program-action@27ec48344d09096db3178318ea723d650fe51460 # v0.5.2
+        with:
+          rpc: ${{ env.RPC }}
+          program: ${{ steps.target.outputs.program_id }}
+          buffer: ${{ steps.buffer.outputs.buffer }}
+          multisig: ${{ steps.target.outputs.multisig }}
+          vault-index: ${{ steps.target.outputs.vault_index }}
+          export: "true"
+
+      - name: Summary
+        env:
+          PROGRAM: ${{ inputs.program }}
+          PROGRAM_ID: ${{ steps.target.outputs.program_id }}
+          MULTISIG: ${{ steps.target.outputs.multisig }}
+          VAULT_INDEX: ${{ steps.target.outputs.vault_index }}
+          VAULT: ${{ steps.vault.outputs.vault }}
+          BUFFER: ${{ steps.buffer.outputs.buffer }}
+          SQUADS_TX: ${{ steps.squads.outputs.tx }}
+        run: |
+          : "${SQUADS_TX:?squads-program-action exported no transaction}"
+          sha=$(sha256sum deploy/sbpf-asm-abort.so | cut -d' ' -f1)
+          moniker=$([ "$NETWORK" = mainnet ] && echo mainnet-beta || echo devnet)
+          {
+            echo "## Emergency abort: $PROGRAM ($NETWORK)"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Program | \`$PROGRAM_ID\` |"
+            echo "| Multisig | \`$MULTISIG\` (vault index $VAULT_INDEX) |"
+            echo "| Vault (upgrade authority, spill) | \`$VAULT\` |"
+            echo "| Buffer | \`$BUFFER\` |"
+            echo "| Binary | 136 bytes, sha256 \`$sha\` |"
+            echo
+            echo "### Create the proposal"
+            echo
+            echo "Squads → Transaction builder → Import, paste:"
+            echo
+            echo '```'
+            echo "$SQUADS_TX"
+            echo '```'
+            echo
+            echo "### Every approver, before approving"
+            echo
+            echo "Check that Squads shows one BPF Loader Upgrade of \`$PROGRAM_ID\` from buffer \`$BUFFER\`, then:"
+            echo
+            echo '```sh'
+            echo "solana program show $BUFFER -u $moniker --commitment finalized   # Authority: $VAULT, Data Length: 136"
+            echo "solana program dump $BUFFER abort.so -u $moniker && sha256sum abort.so   # $sha"
+            echo "solana program show $PROGRAM_ID -u $moniker   # Authority: $VAULT"
+            echo '```'
+            echo
+            echo "Take the expected hash from README.md at a tagged release, not from this page."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  plan:
+    name: Networks with targets
+    runs-on: ubuntu-latest
+    needs: verify
+    if: github.ref == 'refs/heads/master' && (github.event_name == 'schedule' || github.event_name == 'push')
+    outputs:
+      networks: ${{ steps.list.outputs.networks }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: list
+        run: |
+          networks=$(for n in devnet mainnet; do [ -n "$(python3 scripts/targets.py list "$n")" ] && echo "$n"; done \
+            | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read().split()))')
+          echo "networks=$networks" | tee -a "$GITHUB_OUTPUT"
+
+  health:
+    name: Health ${{ matrix.network }}
+    runs-on: ubuntu-latest
+    needs: plan
+    if: needs.plan.outputs.networks != '[]'
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        network: ${{ fromJSON(needs.plan.outputs.networks) }}
+    environment: ${{ matrix.network }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      NETWORK: ${{ matrix.network }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - *install-agave
+      - *doppler
+      - *rpc
+
+      - name: Check targets and deployer balance
+        run: |
+          python3 scripts/targets.py list "$NETWORK" > "$RUNNER_TEMP/targets.txt"
+          failed=0
+          summary="$RUNNER_TEMP/summary.md"
+          { echo "## Abort health: $NETWORK"; echo; echo "| Program | Status |"; echo "|---|---|"; } > "$summary"
+
+          # fd 3, so commands in the loop cannot swallow the target list
+          while read -r name program_id multisig vault_index <&3; do
+            vault=$(solana find-program-derived-address "$SQUADS_PROGRAM" string:multisig "pubkey:$multisig" string:vault "u8:$vault_index" --output json-compact \
+              | python3 -c 'import json,sys; print(json.load(sys.stdin)["address"])')
+            if ! show=$(solana program show "$program_id" --url "$RPC" --output json 2>&1); then
+              status="FAIL: program not found or not upgradeable"; failed=1
+            else
+              authority=$(python3 scripts/targets.py authority <<<"$show")
+              if [ "$authority" != "$vault" ]; then
+                status="FAIL: upgrade authority is $authority, expected vault $vault"; failed=1
+              else
+                dump="$RUNNER_TEMP/$name.so"
+                solana program dump "$program_id" "$dump" --url "$RPC" > /dev/null
+                if python3 - "$dump" deploy/sbpf-asm-abort.so <<'EOF'
+          import sys
+          live, abort = open(sys.argv[1], "rb").read(), open(sys.argv[2], "rb").read()
+          sys.exit(0 if live[: len(abort)] == abort and not any(live[len(abort):]) else 1)
+          EOF
+                then status="ABORTED (running the abort binary)"; echo "::warning::$name on $NETWORK is aborted"
+                else status="ok"
+                fi
+              fi
+            fi
+            [[ "$status" == FAIL* ]] && echo "::error::$name on $NETWORK: $status"
+            echo "| $name (\`$program_id\`) | $status |" >> "$summary"
+          done 3< "$RUNNER_TEMP/targets.txt"
+
+          umask 077
+          printf '%s' "$DEPLOYER_KEYPAIR" > "$RUNNER_TEMP/deployer.json"
+          deployer=$(solana-keygen pubkey "$RUNNER_TEMP/deployer.json")
+          rm -f "$RUNNER_TEMP/deployer.json"
+          lamports=$(solana balance "$deployer" --url "$RPC" --lamports | cut -d' ' -f1)
+          min=$(python3 -c "print(int(float('$MIN_DEPLOYER_BALANCE_SOL') * 1e9))")
+          if [ "$lamports" -lt "$min" ]; then
+            echo "::error::deployer $deployer has $lamports lamports, below $MIN_DEPLOYER_BALANCE_SOL SOL"; failed=1
+            echo "| deployer \`$deployer\` | FAIL: $lamports lamports |" >> "$summary"
+          else
+            echo "| deployer \`$deployer\` | ok: $lamports lamports |" >> "$summary"
+          fi
+          cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+          exit "$failed"
+
+  alert:
+    name: Alert on failure
+    runs-on: ubuntu-latest
+    needs: [verify, abort, plan, health]
+    if: failure() && github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
+    steps:
+      - env:
+          WEBHOOK: ${{ secrets.ABORT_ALERT_WEBHOOK }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "$WEBHOOK" ]; then echo "::error::ABORT_ALERT_WEBHOOK not set; no alert sent"; exit 1; fi
+          payload=$(jq -n --arg text "Emergency abort workflow FAILED: a program may not be abortable. $RUN_URL" '{text: $text}')
+          curl -fsS -X POST -H 'Content-Type: application/json' --data "$payload" "$WEBHOOK"
